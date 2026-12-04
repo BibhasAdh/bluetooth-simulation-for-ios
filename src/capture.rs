@@ -50,7 +50,12 @@ pub fn forwarding() -> bool {
 
 fn send(e: Event) {
     if let Some(tx) = TX.get() {
-        let _ = tx.send(e);
+        // Never block inside a low-level hook (that would stall PC input).
+        if matches!(e, Event::ReleaseAll) {
+            let _ = tx.send_timeout(e, std::time::Duration::from_millis(50));
+        } else {
+            let _ = tx.try_send(e);
+        }
     }
 }
 
@@ -243,5 +248,6 @@ pub fn run(tx: Sender<Event>) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
 
 

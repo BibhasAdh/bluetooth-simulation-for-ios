@@ -18,32 +18,40 @@ use windows::{
 
 use crate::reports::{self, REPORT_MAP};
 
-/// Notify timing stats, logged once a second at debug level (RUST_LOG=debug).
-mod stats {
-    use std::sync::Mutex;
+/// Notification counters, summarised periodically by `main` into the log file.
+pub mod stats {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::{Duration, Instant};
 
-    struct S { start: Instant, n: u32, total: Duration, max: Duration }
-    static STATS: Mutex<Option<S>> = Mutex::new(None);
+    static START: OnceLock<Instant> = OnceLock::new();
+    static SENT: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    static LAT_SUM_US: AtomicU64 = AtomicU64::new(0);
+    static LAT_MAX_US: AtomicU64 = AtomicU64::new(0);
+    static PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
 
+    fn now_ms() -> u64 {
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+    pub fn sent() { SENT.fetch_add(1, Relaxed); }
+    pub fn progress() { PROGRESS_MS.store(now_ms(), Relaxed); }
+    pub fn since_progress_ms() -> u64 { now_ms().saturating_sub(PROGRESS_MS.load(Relaxed)) }
     pub fn record(d: Duration) {
-        let mut g = STATS.lock().unwrap();
-        let s = g.get_or_insert_with(|| S { start: Instant::now(), n: 0, total: Duration::ZERO, max: Duration::ZERO });
-        s.n += 1;
-        s.total += d;
-        s.max = s.max.max(d);
-        if s.start.elapsed() >= Duration::from_secs(1) {
-            log::debug!(
-                "notify: {} reports/s, avg {:.1} ms, max {:.1} ms per send",
-                s.n,
-                s.total.as_secs_f64() * 1000.0 / s.n as f64,
-                s.max.as_secs_f64() * 1000.0
-            );
-            *g = None;
-        }
+        let us = d.as_micros() as u64;
+        DONE.fetch_add(1, Relaxed);
+        LAT_SUM_US.fetch_add(us, Relaxed);
+        LAT_MAX_US.fetch_max(us, Relaxed);
+        progress();
+    }
+    /// (sent, completed, avg completion ms, max completion ms); resets counters.
+    pub fn take() -> (u64, u64, f64, f64) {
+        let (s, d) = (SENT.swap(0, Relaxed), DONE.swap(0, Relaxed));
+        let (sum, max) = (LAT_SUM_US.swap(0, Relaxed), LAT_MAX_US.swap(0, Relaxed));
+        let avg = if d > 0 { sum as f64 / d as f64 / 1000.0 } else { 0.0 };
+        (s, d, avg, max as f64 / 1000.0)
     }
 }
-
 fn uuid(short: u16) -> GUID {
     GUID::from_u128(0x0000_0000_0000_1000_8000_0080_5f9b_34fb | ((short as u128) << 96))
 }
@@ -211,6 +219,10 @@ impl HidPeripheral {
         Ok(Self { _hid: hid, _battery: battery, kb, ms })
     }
 
+    pub fn mouse_inflight(&self) -> usize {
+        self.ms.inflight.load(Ordering::SeqCst)
+    }
+
     pub fn connected(&self) -> bool {
         self.kb.subscribers.load(Ordering::SeqCst) > 0
             || self.ms.subscribers.load(Ordering::SeqCst) > 0
@@ -225,16 +237,26 @@ impl HidPeripheral {
             return true;
         }
         if !force && rc.inflight.load(Ordering::SeqCst) >= MAX_INFLIGHT {
-            return false;
+            // Recovery: if nothing has completed for a while the counter is
+            // stuck (e.g. a completion never fired); reset instead of freezing.
+            if stats::since_progress_ms() > 1500 {
+                log::warn!("notify queue made no progress for 1.5 s; resetting in-flight counter");
+                rc.inflight.store(0, Ordering::SeqCst);
+            } else {
+                return false;
+            }
         }
         let t0 = std::time::Instant::now();
         let inflight = rc.inflight.clone();
         let res = buf(data).and_then(|b| {
             let op = rc.ch.NotifyValueAsync(&b)?;
-            inflight.fetch_add(1, Ordering::SeqCst);
+            if inflight.fetch_add(1, Ordering::SeqCst) == 0 {
+                stats::progress();
+            }
+            stats::sent();
             let done = inflight.clone();
             let set = op.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
-                done.fetch_sub(1, Ordering::SeqCst);
+                let _ = done.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
                 stats::record(t0.elapsed());
                 Ok(())
             }));
@@ -258,5 +280,7 @@ impl HidPeripheral {
         Self::notify(&self.ms, report, force)
     }
 }
+
+
 
 

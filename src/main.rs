@@ -25,8 +25,14 @@ fn remap(usage: u8, swap: bool) -> u8 {
     }
 }
 
+/// Maximum mouse report rate. Motion arriving faster is added up and sent in
+/// the next report, so the Bluetooth queue cannot grow without bound.
+const MOUSE_MAX_HZ: u64 = 120;
+const MOUSE_INTERVAL: Duration = Duration::from_micros(1_000_000 / MOUSE_MAX_HZ);
+
 #[derive(Default)]
 struct State {
+    last_mouse: Option<std::time::Instant>,
     mods: u8,
     keys: Vec<u8>,
     buttons: u8,
@@ -41,11 +47,22 @@ impl State {
         self.dx != 0 || self.dy != 0 || self.wheel != 0 || self.pan != 0
     }
 
-    /// Motion flushes are paced by the BLE queue (`force` = false): if it is
-    /// full the deltas stay accumulated and go out merged on a later tick.
+    /// Time until the next motion report is allowed (zero if due now).
+    fn mouse_wait(&self) -> Duration {
+        self.last_mouse
+            .map_or(Duration::ZERO, |t| MOUSE_INTERVAL.saturating_sub(t.elapsed()))
+    }
+
+    /// Motion flushes (`force` = false) are limited to MOUSE_MAX_HZ and by the
+    /// BLE queue: if not due or the queue is full, the deltas stay accumulated
+    /// and go out merged later. Forced flushes (clicks) are never delayed.
     fn flush_mouse(&mut self, p: &ble::HidPeripheral, force: bool) {
+        if !force && !self.mouse_wait().is_zero() {
+            return;
+        }
         if p.send_mouse(&reports::mouse(self.buttons, self.dx, self.dy, self.wheel, self.pan), force) {
             (self.dx, self.dy, self.wheel, self.pan) = (0, 0, 0, 0);
+            self.last_mouse = Some(std::time::Instant::now());
         }
     }
 }
@@ -70,7 +87,19 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // Release builds have no console: log to %LOCALAPPDATA%\ipad-hid\ipad-hid.log.
+    let mut lb = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if !cfg!(debug_assertions) {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("ipad-hid")) {
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(file) = std::fs::File::create(dir.join("ipad-hid.log")) {
+                lb.target(env_logger::Target::Pipe(Box::new(file)));
+            }
+        }
+    }
+    lb.init();
+    // Default Windows timer ticks are ~15.6 ms, which would coarsen our 1 ms waits.
+    unsafe { windows::Win32::Media::timeBeginPeriod(1) };
     let swap = std::env::args().any(|a| a == "--swap-ctrl-cmd");
 
     let periph = ble::HidPeripheral::start()?;
@@ -91,13 +120,14 @@ fn run() -> Result<()> {
 
     let mut s = State::default();
     let mut was_connected = false;
+    let mut last_stats = std::time::Instant::now();
 
     loop {
         // Block for the first event, then drain everything already queued.
         // Sending a BLE notify blocks until the next connection event, so
         // events pile up meanwhile; draining merges them into ONE report and
         // keeps latency at roughly a single connection interval.
-        let first = match rx.recv_timeout(Duration::from_millis(if s.mouse_dirty() { 1 } else { 250 })) {
+        let first = match rx.recv_timeout(if s.mouse_dirty() { s.mouse_wait().max(Duration::from_millis(1)) } else { Duration::from_millis(250) }) {
             Ok(e) => Some(e),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
@@ -145,6 +175,18 @@ fn run() -> Result<()> {
             s.flush_mouse(&periph, false);
         }
 
+        if last_stats.elapsed() >= Duration::from_secs(5) {
+            last_stats = std::time::Instant::now();
+            let (sent, done, avg, max) = ble::stats::take();
+            if sent > 0 || done > 0 {
+                log::info!(
+                    "5s stats: sent={sent} completed={done} avg_completion={avg:.1}ms max_completion={max:.1}ms inflight={} channel_backlog={}",
+                    periph.mouse_inflight(),
+                    rx.len()
+                );
+            }
+        }
+
         let c = periph.connected();
         if c != was_connected {
             was_connected = c;
@@ -153,6 +195,8 @@ fn run() -> Result<()> {
     }
     Ok(())
 }
+
+
 
 
 
