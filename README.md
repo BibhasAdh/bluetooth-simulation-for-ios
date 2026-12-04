@@ -81,9 +81,11 @@ A BLE notification only goes out at a Bluetooth connection event, and the iPad p
 - Pending events are drained from the channel, and movement is added up into a single report.
 - Up to `MAX_INFLIGHT` (8) mouse notifications can be queued in the Bluetooth stack at once, without waiting for each to finish. Several then go out per connection event.
 - If the queue is full, movement keeps accumulating and goes out as one merged report when a slot frees up, so old positions never build up.
-- Clicks and key presses skip the limit and keep their order. Pending movement is sent before a click so it lands in the right place.
+- Mouse reports are capped at `MOUSE_MAX_HZ` (120 per second, in `src/main.rs`). Movement arriving faster is added up and sent in the next report, so the total distance is unchanged. The cap stops a hidden backlog from growing in Windows' Bluetooth queue, which would otherwise show up as input that gets more and more delayed over time.
+- Clicks and key presses skip both limits and keep their order. Pending movement is sent before a click so it lands in the right place.
+- Safety net: if the in-flight count is full and nothing has completed for 1.5 seconds, the counter is reset (and a warning is logged) instead of leaving the mouse frozen.
 
-`MAX_INFLIGHT` is the knob to tune: lower if the pointer trails your hand, higher if it is still choppy.
+Tuning knobs: `MOUSE_MAX_HZ` (`src/main.rs`) and `MAX_INFLIGHT` (`src/ble.rs`). If input still gets delayed after long use, lower `MOUSE_MAX_HZ` (try 100, then 80). If the pointer trails your hand, lower `MAX_INFLIGHT`; if it is choppy, raise it.
 
 ### 5. Tray and lifecycle (`src/tray.rs`)
 
@@ -93,8 +95,8 @@ The tray icon is a `Shell_NotifyIcon` icon owned by the capture window. It is dr
 
 | File | Role |
 |---|---|
-| `src/main.rs` | Startup, single-instance check, error dialogs, event → report loop |
-| `src/ble.rs` | BLE HID GATT server, advertising, non-blocking notify queue, timing stats |
+| `src/main.rs` | Startup, single-instance check, error dialogs, log file, event → report loop, 120 Hz mouse cap |
+| `src/ble.rs` | BLE HID GATT server, advertising, non-blocking notify queue, queue watchdog, stats counters |
 | `src/reports.rs` | HID report descriptor and report encoders (with unit tests) |
 | `src/keymap.rs` | Windows scan code → HID usage table (with unit tests) |
 | `src/capture.rs` | Keyboard and mouse hooks, Raw Input, hidden window, hotkey |
@@ -108,7 +110,24 @@ $env:RUST_LOG = "debug"; cargo run           # console build with logs
 cargo build --release                        # hidden-window release exe
 ```
 
-In debug builds a console window is shown. With `RUST_LOG=debug` it prints one line per second with Bluetooth reports per second and how long each send takes (average and max). Use it to see whether lag comes from the iPad's connection interval. Release builds hide the console, so these logs are not visible there. Stop a running copy before rebuilding, because Windows can't replace a running exe.
+Debug builds show a console window and print logs there. Stop a running copy before rebuilding, because Windows can't replace a running exe.
+
+### Log file
+
+Release builds have no console, so they write a log to `%LOCALAPPDATA%\ipad-hid\ipad-hid.log`. The file is restarted every time the app launches, so copy it before relaunching if you want to keep it. It records startup, pairing and connection events, forwarding on/off, warnings, and a line every 5 seconds while reports are being sent:
+
+```
+5s stats: sent=488 completed=487 avg_completion=1.4ms max_completion=4.2ms inflight=1 channel_backlog=0
+```
+
+| Field | Meaning |
+|---|---|
+| `sent` / `completed` | Notifications handed to Windows / accepted by it in the last 5 s |
+| `avg_completion` / `max_completion` | How long Windows took to accept each one |
+| `inflight` | Mouse notifications currently queued |
+| `channel_backlog` | Input events the app has not processed yet |
+
+`completed` means Windows accepted the report into its own Bluetooth queue. It does not prove the iPad has received it, so a growing delay can be invisible in these numbers. If something looks wrong, include the last 20-30 lines of the log when reporting it.
 
 ## Limitations
 
