@@ -1,0 +1,11 @@
+[package]
+name = "ipad-hid"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+crossbeam-channel = "0.5.17"
+env_logger = "0.11.12"
+log = "0.4.35"
+windows = { version = "0.101.0", features = ["Devices_Bluetooth", "Devices_Bluetooth_GenericAttributeProfile", "Devices_Radios", "Foundation", "Foundation_Collections", "Storage_Streams", "Security_Cryptography", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_WinRT", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_System_Registry", "Win32_Security", "Media_Audio", "Devices_Enumeration"] }
